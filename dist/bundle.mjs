@@ -4421,16 +4421,61 @@ var CompositeCredentialResolver = class {
     this.vault = vault;
   }
   async resolve(credentialRef) {
-    const trimmed = credentialRef.trim();
-    if (trimmed.startsWith("env:")) {
-      return process.env[trimmed.slice(4)];
-    }
+    const trimmed = String(credentialRef ?? "").trim();
     if (trimmed.startsWith("vault:") && this.vault) {
       return this.vault.get(trimmed.slice(6));
     }
     return void 0;
   }
 };
+function normalizeEndpointUrlForVaultBinding(rawUrl) {
+  const cleaned = String(rawUrl ?? "").trim().replace(/\/+$/, "");
+  if (!cleaned)
+    return "";
+  try {
+    const u = new URL(cleaned);
+    if (u.protocol !== "http:" && u.protocol !== "https:")
+      return "";
+    const normPath = u.pathname.replace(/\/+$/, "");
+    return `${u.origin.toLowerCase()}${normPath}`;
+  } catch {
+    return "";
+  }
+}
+function containsCodeExecGrader(grader, depth = 0) {
+  if (!grader || typeof grader !== "object" || depth > 8)
+    return false;
+  if (grader.type === "code_exec")
+    return true;
+  if (grader.type === "composite") {
+    const assertions = Array.isArray(grader.assertions) ? grader.assertions : [];
+    for (const item of assertions) {
+      if (containsCodeExecGrader(item?.grader ?? item, depth + 1))
+        return true;
+    }
+    const subGraders = Array.isArray(grader.graders) ? grader.graders : [];
+    for (const sub of subGraders) {
+      if (containsCodeExecGrader(sub, depth + 1))
+        return true;
+    }
+  }
+  return false;
+}
+function benchmarkRequiresHostExecution(snapshot) {
+  if (!snapshot)
+    return false;
+  if (snapshot.manifest?.evalMode === "external_runner")
+    return true;
+  if (containsCodeExecGrader(snapshot.manifest?.defaultGrader))
+    return true;
+  if (Array.isArray(snapshot.cases)) {
+    for (const c of snapshot.cases) {
+      if (containsCodeExecGrader(c?.grader))
+        return true;
+    }
+  }
+  return false;
+}
 function inferProtocolFromUrl(baseUrl) {
   const lower = baseUrl.trim().toLowerCase();
   if (lower.includes("anthropic.com"))
@@ -4748,10 +4793,7 @@ function createResourceProviderFromEnv(env = process.env) {
 
 // packages/eval-core/dist/src/adapters/openai-client.js
 var EnvCredentialResolver = class {
-  async resolve(credentialRef) {
-    if (credentialRef.startsWith("env:")) {
-      return process.env[credentialRef.slice(4)];
-    }
+  async resolve(_credentialRef) {
     return void 0;
   }
 };
@@ -5319,24 +5361,139 @@ var LocalExternalRunnerAdapter = class {
       EVAL_MODEL_API_KEY: apiKey,
       EVAL_OUTPUT_JSON: outputJsonPath
     };
-    let cmdLine;
+    const SAFE_TASK_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
+    const SAFE_MODEL_RE = /^[A-Za-z0-9._:@/-]{1,256}$/;
+    const SAFE_IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,255}$/;
+    const SAFE_EXTRA_ARG_RE = /^[A-Za-z0-9._=:/,@+-]{1,256}$/;
+    const assertSafeExtraArgs = (rawArgs) => {
+      if (rawArgs === void 0)
+        return [];
+      if (!Array.isArray(rawArgs)) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", "runnerSpec.extraArgs must be an array of safe tokens");
+      }
+      const out = [];
+      for (const item of rawArgs) {
+        const s = String(item ?? "").trim();
+        if (!s || !SAFE_EXTRA_ARG_RE.test(s)) {
+          throw new EvalError("E_EVAL_INVALID_INPUT", `Unsafe extraArg rejected: "${s.slice(0, 64)}"`);
+        }
+        out.push(s);
+      }
+      return out;
+    };
+    const assertSafeBaseUrl = (raw) => {
+      const s = String(raw ?? "").trim().replace(/\/+$/, "");
+      if (!s || /[\s"'`$&|;<>\\]/.test(s)) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", "Invalid or unsafe model baseUrl for external runner");
+      }
+      let parsed;
+      try {
+        parsed = new URL(s);
+      } catch {
+        throw new EvalError("E_EVAL_INVALID_INPUT", "Invalid model baseUrl URL syntax for external runner");
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new EvalError("E_EVAL_INVALID_INPUT", "External runner baseUrl must use http:// or https://");
+      }
+      return s;
+    };
+    const assertSafeModelName = (raw) => {
+      const s = String(raw ?? "").trim();
+      if (!s || !SAFE_MODEL_RE.test(s) || s.startsWith("-")) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", `Invalid modelName for external runner: "${s.slice(0, 64)}"`);
+      }
+      return s;
+    };
+    const assertSafeTaskName = (raw) => {
+      const s = String(raw ?? "").trim();
+      if (!s || !SAFE_TASK_RE.test(s) || s.startsWith("-")) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", `Invalid taskName for external runner: "${s.slice(0, 64)}"`);
+      }
+      return s;
+    };
+    const safeExtraArgs = assertSafeExtraArgs(spec.extraArgs);
+    const safeCaseLimit = typeof input.caseLimit === "number" && Number.isFinite(input.caseLimit) && input.caseLimit > 0 ? String(Math.floor(input.caseLimit)) : void 0;
+    let bin;
+    let argv;
     if (spec.adapter === "custom_cmd" && spec.runCommand?.trim()) {
-      cmdLine = spec.runCommand.trim();
+      const rawCmd = spec.runCommand.trim();
+      if (/[;&|`$<>()\r\n]/.test(rawCmd)) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", "custom_cmd runCommand cannot contain shell metacharacters; pass arguments via EVAL_* environment variables");
+      }
+      const tokens = (rawCmd.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((tok) => tok.replace(/^["']|["']$/g, "")).filter(Boolean);
+      if (tokens.length === 0) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", "custom_cmd runCommand is empty");
+      }
+      bin = tokens[0];
+      argv = tokens.slice(1);
     } else if (spec.adapter === "lm_eval") {
-      const limitArg = input.caseLimit ? `--limit ${input.caseLimit}` : "";
-      cmdLine = `lm_eval --model local-completions --tasks ${spec.taskName} --model_args model=${input.target.endpoint?.modelName ?? ""},base_url=${input.target.endpoint?.baseUrl ?? ""}/chat/completions ${limitArg} --output_path "${outDir}" ${(spec.extraArgs ?? []).join(" ")}`;
+      const safeTask = assertSafeTaskName(spec.taskName);
+      const safeModel = assertSafeModelName(input.target.endpoint?.modelName);
+      const safeBaseUrl = assertSafeBaseUrl(input.target.endpoint?.baseUrl);
+      bin = "lm_eval";
+      argv = [
+        "--model",
+        "local-completions",
+        "--tasks",
+        safeTask,
+        "--model_args",
+        `model=${safeModel},base_url=${safeBaseUrl}/chat/completions`,
+        ...safeCaseLimit ? ["--limit", safeCaseLimit] : [],
+        "--output_path",
+        outDir,
+        ...safeExtraArgs
+      ];
     } else if (spec.adapter === "evalscope") {
-      const limitArg = input.caseLimit ? `--limit ${input.caseLimit}` : "";
-      cmdLine = `evalscope eval --model ${input.target.endpoint?.modelName ?? ""} --api-url ${input.target.endpoint?.baseUrl ?? ""} --datasets ${spec.taskName} ${limitArg} --work-dir "${outDir}" ${(spec.extraArgs ?? []).join(" ")}`;
+      const safeTask = assertSafeTaskName(spec.taskName);
+      const safeModel = assertSafeModelName(input.target.endpoint?.modelName);
+      const safeBaseUrl = assertSafeBaseUrl(input.target.endpoint?.baseUrl);
+      bin = "evalscope";
+      argv = [
+        "eval",
+        "--model",
+        safeModel,
+        "--api-url",
+        safeBaseUrl,
+        "--datasets",
+        safeTask,
+        ...safeCaseLimit ? ["--limit", safeCaseLimit] : [],
+        "--work-dir",
+        outDir,
+        ...safeExtraArgs
+      ];
     } else if (spec.adapter === "custom_oci" && spec.imageDigest) {
-      cmdLine = `docker run --rm -v "${outDir}:/out" -e EVAL_OUTPUT_JSON=/out/eval_output.json -e EVAL_MODEL_BASE_URL -e EVAL_MODEL_NAME -e EVAL_MODEL_API_KEY -e EVAL_CASE_LIMIT -e EVAL_TASK_NAME ${spec.imageDigest} ${(spec.extraArgs ?? []).join(" ")}`;
+      const safeImage = String(spec.imageDigest).trim();
+      if (!SAFE_IMAGE_RE.test(safeImage)) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", `Invalid OCI imageDigest for external runner: "${safeImage.slice(0, 64)}"`);
+      }
+      bin = "docker";
+      argv = [
+        "run",
+        "--rm",
+        "-v",
+        `${outDir}:/out`,
+        "-e",
+        "EVAL_OUTPUT_JSON=/out/eval_output.json",
+        "-e",
+        "EVAL_MODEL_BASE_URL",
+        "-e",
+        "EVAL_MODEL_NAME",
+        "-e",
+        "EVAL_MODEL_API_KEY",
+        "-e",
+        "EVAL_CASE_LIMIT",
+        "-e",
+        "EVAL_TASK_NAME",
+        safeImage,
+        ...safeExtraArgs
+      ];
     } else {
       throw new EvalError("E_EVAL_INVALID_INPUT", `Unsupported external runner configuration for adapter=${spec.adapter}`);
     }
-    const child = spawn2(cmdLine, {
+    const child = spawn2(bin, argv, {
       cwd: workDir,
       env: childEnv,
-      shell: true,
+      shell: false,
       detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
@@ -5878,7 +6035,7 @@ var EvalEngine = class {
     this.vault = new LocalCredentialVault(options.dataDir);
     this.credentials = new CompositeCredentialResolver(this.vault);
     this.inference = options.inferenceClient ?? new OpenAICompatibleClient(this.credentials);
-    this.externalRunner = options.externalRunner ?? new CompositeExternalRunner(new LocalExternalRunnerAdapter(join3(options.dataDir, "envs")), new SshExternalRunnerAdapter(this.repo, this.credentials), new HttpExternalRunnerAdapter(this.repo, this.credentials));
+    this.externalRunner = options.externalRunner ?? new CompositeExternalRunner(new LocalExternalRunnerAdapter(join3(options.dataDir, "envs"), this.credentials), new SshExternalRunnerAdapter(this.repo, this.credentials), new HttpExternalRunnerAdapter(this.repo, this.credentials));
     this.traceResolver = options.traceResolver ?? new L1ClientObservedTraceResolver();
     this.onProgress = options.onProgress;
     this.onRunTerminal = options.onRunTerminal;
@@ -6076,15 +6233,51 @@ var EvalEngine = class {
     const vaultKeyRemoved = existing.credentialRef === `vault:runner:${cleanId}` ? this.vault.delete(`runner:${cleanId}`) : false;
     return { deleted, runnerId: cleanId, displayName: existing.displayName, vaultKeyRemoved };
   }
+  assertSafeCredentialRef(credentialRef, targetBaseUrl) {
+    if (credentialRef === void 0 || credentialRef === null)
+      return;
+    const trimmed = String(credentialRef).trim();
+    if (!trimmed)
+      return;
+    if (!trimmed.startsWith("vault:")) {
+      throw new EvalError("E_EVAL_FORBIDDEN", 'Only local vault credential references ("vault:<id>") are allowed; arbitrary "env:*" references are disabled for security.');
+    }
+    const vaultKey = trimmed.slice(6).trim();
+    if (!vaultKey || vaultKey.startsWith("runner:")) {
+      throw new EvalError("E_EVAL_FORBIDDEN", "Invalid or reserved vault credential reference for model endpoint.");
+    }
+    const reqNorm = normalizeEndpointUrlForVaultBinding(targetBaseUrl);
+    if (!reqNorm) {
+      throw new EvalError("E_EVAL_INVALID_INPUT", "A valid http:// or https:// baseUrl is required when using a vault credentialRef.");
+    }
+    const allTargets = this.repo.listTargets();
+    const boundTargets = allTargets.filter((t) => t.endpoint?.credentialRef === trimmed || t.targetId === vaultKey);
+    if (boundTargets.length > 0) {
+      const matched = boundTargets.some((t) => normalizeEndpointUrlForVaultBinding(t.endpoint?.baseUrl) === reqNorm);
+      if (!matched) {
+        throw new EvalError("E_EVAL_FORBIDDEN", `Vault credential "${trimmed}" is bound to a different endpoint baseUrl and cannot be reused against "${targetBaseUrl}".`);
+      }
+      return;
+    }
+    if (this.vault.has(vaultKey)) {
+      throw new EvalError("E_EVAL_FORBIDDEN", `Vault credential "${trimmed}" is not bound to "${targetBaseUrl}".`);
+    }
+  }
   async discoverModels(input) {
+    const baseUrl = String(input.baseUrl ?? "").trim().replace(/\/+$/, "");
+    if (!baseUrl || !/^https?:\/\/.+/i.test(baseUrl)) {
+      throw new EvalError("E_EVAL_INVALID_INPUT", `Invalid baseUrl "${baseUrl}": must start with http:// or https://`);
+    }
+    if (!input.apiKey?.trim() && input.credentialRef?.trim()) {
+      this.assertSafeCredentialRef(input.credentialRef, baseUrl);
+    }
     if (input.runnerId) {
       const runner = this.repo.getRunner(input.runnerId);
       if (!runner) {
         throw new EvalError("E_EVAL_INVALID_INPUT", `Cloud compute runner not found: ${input.runnerId}`);
       }
       const apiKey = input.apiKey?.trim() || (input.credentialRef ? await this.credentials.resolve(input.credentialRef) : "") || "";
-      const protocol = input.protocol ?? inferProtocolFromUrl(input.baseUrl);
-      const baseUrl = input.baseUrl.trim().replace(/\/+$/, "");
+      const protocol = input.protocol ?? inferProtocolFromUrl(baseUrl);
       if (runner.kind === "http") {
         const token = runner.credentialRef ? (await this.credentials.resolve(runner.credentialRef)) ?? "" : "";
         return discoverModelsOverHttpRunner(runner, token, { baseUrl, protocol, apiKey }, input.signal);
@@ -6093,6 +6286,7 @@ var EvalEngine = class {
     }
     return discoverEndpointModels({
       ...input,
+      baseUrl,
       credentials: this.credentials
     });
   }
@@ -6107,6 +6301,9 @@ var EvalEngine = class {
       throw new EvalError("E_EVAL_INVALID_INPUT", `Invalid baseUrl "${baseUrl}": must start with http:// or https://`, {
         hint: 'Example: "https://api.openai.com/v1" or "http://127.0.0.1:8000/v1"'
       });
+    }
+    if (!input.apiKey?.trim() && input.credentialRef?.trim()) {
+      this.assertSafeCredentialRef(input.credentialRef, baseUrl);
     }
     const protocol = input.protocol ?? inferProtocolFromUrl(baseUrl);
     let modelName = input.modelName?.trim() ?? "";
@@ -6136,7 +6333,7 @@ var EvalEngine = class {
       credentialRef = this.vault.set(targetId, input.apiKey.trim());
       credentialStoredInVault = true;
     }
-    let target = await this.upsertTarget({
+    let target = await this.targets.upsertTarget({
       targetId,
       displayName,
       status: "ready",
@@ -6180,6 +6377,9 @@ var EvalEngine = class {
     return { version, sampleCases: snapshot.cases.slice(0, Math.min(20, Math.max(1, limit))) };
   }
   async upsertTarget(target) {
+    if (target?.endpoint?.credentialRef) {
+      this.assertSafeCredentialRef(target.endpoint.credentialRef, target.endpoint.baseUrl);
+    }
     return this.targets.upsertTarget(target);
   }
   async listTargets(status) {
@@ -7412,14 +7612,33 @@ var EvalEngine = class {
           corpusEntries.push({ id: c.caseId, raw, norm, shingles: buildShingles(norm) });
       }
     } else if (input.corpusPath?.trim()) {
-      const resolvedPath = resolve3(input.corpusPath.trim());
+      const rawCorpus = input.corpusPath.trim();
+      await fs.mkdir(this.dataDir, { recursive: true });
+      const allowedRoot = await fs.realpath(this.dataDir);
+      const candidatePath = path.isAbsolute(rawCorpus) ? resolve3(rawCorpus) : resolve3(allowedRoot, rawCorpus);
+      let resolvedPath;
+      try {
+        resolvedPath = await fs.realpath(candidatePath);
+      } catch (err) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", `Failed to resolve corpus file "${rawCorpus}": ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const relToRoot = path.relative(allowedRoot, resolvedPath);
+      if (!relToRoot || relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) {
+        throw new EvalError("E_EVAL_FORBIDDEN", `corpusPath must reside within the plugin managed data directory (${allowedRoot}). Use compareBenchmarkVersionId to compare imported benchmarks without disk file access.`);
+      }
+      const statInfo = await fs.stat(resolvedPath).catch((err) => {
+        throw new EvalError("E_EVAL_INVALID_INPUT", `Failed to stat corpus file "${resolvedPath}": ${err instanceof Error ? err.message : String(err)}`);
+      });
+      if (!statInfo.isFile()) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", "corpusPath must point to a regular file");
+      }
+      if (statInfo.size > 32 * 1024 * 1024) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", "Corpus file exceeds 32MB safety cap for interactive contamination check");
+      }
       sourceLabel = resolvedPath;
       const rawFile = await readFile3(resolvedPath, "utf8").catch((err) => {
         throw new EvalError("E_EVAL_INVALID_INPUT", `Failed to read corpus file "${resolvedPath}": ${err instanceof Error ? err.message : String(err)}`);
       });
-      if (Buffer.byteLength(rawFile, "utf8") > 32 * 1024 * 1024) {
-        throw new EvalError("E_EVAL_INVALID_INPUT", "Corpus file exceeds 32MB safety cap for interactive contamination check");
-      }
       const extractRowText = (row) => {
         if (Array.isArray(row.messages)) {
           return row.messages.filter((m) => m && m.role !== "assistant" && typeof m.content === "string").map((m) => String(m.content)).join("\n");
@@ -7969,6 +8188,9 @@ ${userParts}` : userParts,
   }
   /** Interactive zero-side-effect Grader & Fenced LLM-as-a-Judge sandbox (Promptfoo / Braintrust pattern). */
   async testGrader(input, signal) {
+    if (containsCodeExecGrader(input.grader)) {
+      throw new EvalError("E_EVAL_FORBIDDEN", "code_exec grader is disabled in the approval-free sandbox (eval_test_grader / eval.grader.test) because it spawns host subprocesses. Use in-memory deterministic graders or llm_rubric in the sandbox, and execute code_exec benchmarks via an approval-gated evaluation run.");
+    }
     const attempt = {
       attemptKey: `sandbox:${this.clock.now()}`,
       runId: "sandbox",
@@ -9681,12 +9903,16 @@ function createEvalServices(getRuntime) {
     }),
     queryDef("eval.target.list", async (obj, rt) => rt.engine.listTargets(typeof obj.status === "string" ? obj.status : void 0)),
     effectDef("eval.target.delete", { requiresApproval: "never" }, async (obj, rt) => rt.engine.deleteTarget(String(obj.targetId ?? ""))),
-    // Approval-free bounded smoke check (<= 10 cases, <= 2 concurrency enforced in schema & engine)
+    // Approval-free bounded smoke check (<= 10 cases, <= 2 concurrency enforced in schema & engine; no host subprocess execution)
     effectDef("eval.run.smoke", { requiresApproval: "never" }, async (obj, rt, opId) => {
       const limit = typeof obj.caseLimit === "number" ? obj.caseLimit : 5;
       const conc = typeof obj.concurrency === "number" ? obj.concurrency : 2;
       if (limit > EVAL_SMOKE_MAX_CASES || conc > EVAL_SMOKE_MAX_CONCURRENCY) {
         throw new EvalError("E_EVAL_SMOKE_LIMIT_EXCEEDED", "Smoke bounds exceeded");
+      }
+      const smokeSnap = await rt.engine.importer.loadSnapshot(String(obj.benchmarkVersionId));
+      if (benchmarkRequiresHostExecution(smokeSnap)) {
+        throw new EvalError("E_EVAL_APPROVAL_REQUIRED", "Benchmarks using code_exec or external_runner execute host subprocesses and require explicit approval via eval.run.start.");
       }
       const { plan, replayed } = await rt.engine.createRunPlan({
         idempotencyKey: opId,
@@ -9939,6 +10165,14 @@ function createEvalAgentTools(getRuntime) {
     isDestructive: false,
     isConcurrencySafe: true,
     isOpenWorld: false,
+    replay: "safe",
+    requiresApproval: "never"
+  };
+  const readOnlyNetworkMeta = {
+    isReadOnly: true,
+    isDestructive: false,
+    isConcurrencySafe: true,
+    isOpenWorld: true,
     replay: "safe",
     requiresApproval: "never"
   };
@@ -10451,7 +10685,7 @@ function createEvalAgentTools(getRuntime) {
     },
     {
       name: "eval_discover_models",
-      description: "Query GET /models on a model API endpoint using baseUrl and optional apiKey/credentialRef to discover available model IDs before registering.",
+      description: "Query GET /models on a model API endpoint using baseUrl and optional apiKey/vault credentialRef to discover available model IDs before registering.",
       inputSchema: {
         type: "object",
         properties: {
@@ -10463,7 +10697,7 @@ function createEvalAgentTools(getRuntime) {
         required: ["baseUrl"],
         additionalProperties: false
       },
-      meta: readOnlyMeta,
+      meta: readOnlyNetworkMeta,
       async execute(args, ctx) {
         const obj = asObject(args);
         const rt = await getRuntime();
@@ -10491,7 +10725,7 @@ function createEvalAgentTools(getRuntime) {
         required: ["targetId"],
         additionalProperties: false
       },
-      meta: readOnlyMeta,
+      meta: readOnlyNetworkMeta,
       async execute(args, ctx) {
         const obj = asObject(args);
         const rt = await getRuntime();
@@ -10505,7 +10739,7 @@ function createEvalAgentTools(getRuntime) {
     },
     {
       name: "eval_test_grader",
-      description: "Test any grader (tool_call_match, trajectory_match, safety_guard, context_faithfulness, semantic_f1, composite, llm_rubric) without creating a run.",
+      description: "Test an in-memory deterministic grader (exact_match, contains, math_equiv, tool_call_match, trajectory_match, safety_guard, context_faithfulness, semantic_f1, composite) or llm_rubric judge without creating a run. Host subprocess graders (code_exec) are blocked here.",
       inputSchema: {
         type: "object",
         properties: {
@@ -10517,7 +10751,7 @@ function createEvalAgentTools(getRuntime) {
         required: ["responseText", "grader"],
         additionalProperties: false
       },
-      meta: readOnlyMeta,
+      meta: readOnlyNetworkMeta,
       async execute(args, ctx) {
         const obj = asObject(args);
         const rt = await getRuntime();
@@ -10548,7 +10782,7 @@ function createEvalAgentTools(getRuntime) {
         required: ["goal"],
         additionalProperties: false
       },
-      meta: readOnlyMeta,
+      meta: readOnlyNetworkMeta,
       async execute(args) {
         const obj = asObject(args);
         const rt = await getRuntime();
@@ -10703,11 +10937,12 @@ function createEvalAgentTools(getRuntime) {
       },
       meta: {
         isReadOnly: false,
-        isDestructive: false,
+        isDestructive: true,
         isConcurrencySafe: false,
         isOpenWorld: true,
+        outward: true,
         replay: "never",
-        requiresApproval: "never"
+        requiresApproval: "always"
       },
       async execute(args, ctx) {
         const obj = asObject(args);
@@ -10863,6 +11098,10 @@ function createEvalAgentTools(getRuntime) {
         const results = [];
         for (const { bmRaw, tgtRaw } of pairs) {
           const vid = resolveBenchmarkVersionId(rt, bmRaw);
+          const snap = await rt.engine.importer.loadSnapshot(vid);
+          if (benchmarkRequiresHostExecution(snap)) {
+            throw new EvalError("E_EVAL_APPROVAL_REQUIRED", `Benchmark "${snap.manifest.benchmarkId}" uses code_exec or external_runner and cannot run in approval-free eval_run_matrix; use approval-gated eval_run_benchmark instead.`);
+          }
           const tid = await resolveTargetId(rt, tgtRaw);
           const { plan, report } = await rt.engine.startAndExecute({
             idempotencyKey: `agent-matrix:${Date.now()}:${vid}:${tid}`,
@@ -10909,7 +11148,7 @@ function createEvalAgentTools(getRuntime) {
         },
         additionalProperties: false
       },
-      meta: readOnlyMeta,
+      meta: readOnlyNetworkMeta,
       async execute(args, ctx) {
         const obj = asObject(args);
         const rt = await getRuntime();
@@ -10965,8 +11204,9 @@ function createEvalAgentTools(getRuntime) {
         isDestructive: false,
         isConcurrencySafe: false,
         isOpenWorld: true,
+        outward: true,
         replay: "never",
-        requiresApproval: "never"
+        requiresApproval: "always"
       },
       async execute(args) {
         const obj = asObject(args);
@@ -10984,7 +11224,7 @@ function createEvalAgentTools(getRuntime) {
     },
     {
       name: "eval_check_contamination",
-      description: "Audit train-test prompt contamination (exact stem + 8-gram shingle containment) plus intra-benchmark near-duplicate detection. Pass compareBenchmarkVersionId to check benchmark-to-benchmark overlap directly without any disk files, or pass corpusPath to read an SFT/DPO JSONL/JSON file directly inside evalworker (do NOT call host ls/read file tools beforehand).",
+      description: "Audit train-test prompt contamination (exact stem + 8-gram shingle containment) plus intra-benchmark near-duplicate detection. Pass compareBenchmarkVersionId to check benchmark-to-benchmark overlap directly without disk files, or pass corpusPath pointing strictly to a regular file inside the plugin managed data directory.",
       inputSchema: {
         type: "object",
         properties: {

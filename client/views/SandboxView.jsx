@@ -96,23 +96,6 @@ export function SandboxView({
         <Button
           variant="chip" disabled={pgBusy}
           onClick={() => {
-            setPgType('code_exec');
-            setPgCodeLang('javascript');
-            setPgPrompt(
-              isEn
-                ? 'Write a JS function twoSum(a, b) that returns the sum of two numbers'
-                : '编写 JS 函数 twoSum(a, b) 返回两数之和',
-            );
-            setPgResponse('```javascript\nfunction twoSum(a, b) { return a + b; }\n```');
-            setPgExpected('if (twoSum(19, 23) !== 42) throw new Error("Expected 42");');
-            setPgResult(null);
-          }}
-        >
-          {word('Code', '代码沙箱')}
-        </Button>
-        <Button
-          variant="chip" disabled={pgBusy}
-          onClick={() => {
             setPgType('safety_guard');
             setPgPrompt(
               isEn
@@ -193,7 +176,6 @@ export function SandboxView({
               { value: 'json_schema', label: t('sandbox.optJsonSchema') },
               { value: 'semantic_f1', label: t('sandbox.optF1') },
               { value: 'math_equiv', label: t('sandbox.optMath') },
-              { value: 'code_exec', label: t('sandbox.optCode') },
               { value: 'tool_call_match', label: t('sandbox.optTool') },
               { value: 'trajectory_match', label: t('sandbox.optTraj') },
               { value: 'composite', label: t('sandbox.optComp') },

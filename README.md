@@ -30,6 +30,13 @@ Model evaluation workbench plugin for **Agnes Harness (AGH)** (`engines.agh: >=0
   - Revoked additive UI approval and refreshed → sidebar entry completely removed (`0` leaked UI nodes) while preserving backend data.
   - Full production acceptance completed with live OpenAI-compatible router (`agnes-3.0-flash` / `agnes-2.5-flash`), online Hugging Face / GitHub benchmarks (`arc-easy` 200 cases, `cmmlu-zh` 100 cases), custom JSONL upload, remote SSH Linux runner dispatch, AR1 full run approval, OTel Trace audit, and prompt-injection LLM judge verification (`0` console/page errors).
 
+## Security Hardening (v1.3.4)
+
+- **Approval-free Sandbox Hardening**: `code_exec` (direct or nested inside `composite`) is explicitly rejected in approval-free `eval_test_grader` / `eval.grader.test`, and host-subprocess benchmarks (`code_exec` / `external_runner`) are rejected in approval-free `eval.run.smoke` and `eval_run_matrix`.
+- **Credential Isolation**: Removed arbitrary `env:*` credential resolution from `CompositeCredentialResolver` and `EnvCredentialResolver`; only `vault:<id>` references are accepted, and `vault:<id>` credentials bound to a registered target cannot be reused against a different `baseUrl` in `discoverModels` / `registerEndpoint` / `upsertTarget`.
+- **No Shell Interpolation in External Runners**: Refactored `LocalExternalRunnerAdapter.submitJob` across `lm_eval`, `evalscope`, `custom_oci`, and `custom_cmd` to use `spawn(bin, argv, { shell: false })` with strict argument/URL/image/task validation.
+- **Approval Boundaries & File Access**: Upgraded `eval_run_benchmark` to `requiresApproval: "always"`, marked all network-calling read-only tools (`eval_discover_models`, `eval_probe_target`, `eval_test_grader`, `eval_recommend_benchmarks`, `eval_pairwise_judge`) with `isOpenWorld: true`, and restricted `eval_check_contamination` `corpusPath` via canonical `realpath` containment strictly to the plugin managed data directory.
+
 ## License
 
 Apache-2.0 — see [LICENSE](./LICENSE).
