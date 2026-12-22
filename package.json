@@ -1,0 +1,781 @@
+{
+  "name": "@wufangyong12138/eval-workbench",
+  "version": "1.3.3",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=24.10.0",
+    "agh": ">=0.1.0 <1.0.0"
+  },
+  "exports": "./dist/bundle.mjs",
+  "files": ["dist", "client", "README.md", "LICENSE", "agh.market.json"],
+  "agnesDocs": {
+    "en": "README.md"
+  },
+  "agnes": {
+    "provides": ["skills", "tool", "ui", "service"],
+    "metadata": {
+      "displayName": "Eval Agent Workbench",
+      "summary": "Additive model evaluation workbench & normal-session agent skills/tools — evaluate, compare A/B, and triage failures without switching applications.",
+      "description": "Model evaluation workbench plugin for Agnes Harness. Adds a sidebar workbench page without replacing your adopted application, and registers skills and tools directly usable in normal conversations.",
+      "locales": {
+        "zh-CN": {
+          "displayName": "模型评测 Agent 工作台",
+          "summary": "免切换应用侧栏工作台 + 普通会话技能与工具：接入任意模型 URL 与 API Key 即可发起评测、A/B 对比与智能错题归因。",
+          "description": "面向任意大模型 API 的模型评测工作台插件，支持免切换应用侧栏直达与普通会话技能/工具调用，覆盖 OpenAI / Anthropic / Gemini 协议接入、本地与开源题集快照、免批 Smoke、全量评测、A/B 显著性检验、排行榜与 Agent 错题归因。"
+        }
+      }
+    },
+    "clientDescriptors": [
+      {
+        "rowId": "ext:agh-eval/main",
+        "path": "./client/agnes.client.json"
+      }
+    ],
+    "plugins": [
+      {
+        "id": "ext:agh-eval/main",
+        "export": "evalPlugin",
+        "apiRange": "^5.32.0",
+        "inject": ["skills", "tools", "services", "profileRuntime"],
+        "runtime": "in-process",
+        "default": false,
+        "capabilities": {
+          "ui": true,
+          "store": true,
+          "wake": true,
+          "tools": {
+            "prefix": "eval_",
+            "names": [
+              "eval_list_runs",
+              "eval_get_report",
+              "eval_compare_runs",
+              "eval_get_leaderboard",
+              "eval_submit_review",
+              "eval_inspect_failures",
+              "eval_triage_run",
+              "eval_release_decision",
+              "eval_get_memory",
+              "eval_list_assets",
+              "eval_upsert_target",
+              "eval_discover_models",
+              "eval_probe_target",
+              "eval_test_grader",
+              "eval_recommend_benchmarks",
+              "eval_import_benchmark",
+              "eval_check_benchmark_env",
+              "eval_deploy_benchmark_env",
+              "eval_run_benchmark",
+              "eval_run_matrix",
+              "eval_pairwise_judge",
+              "eval_pull_open_benchmark",
+              "eval_check_contamination",
+              "eval_upload_benchmark",
+              "eval_delete_target",
+              "eval_export_traces"
+            ]
+          },
+          "streams": [
+            {
+              "name": "eval.progress",
+              "scope": "profile",
+              "directions": ["outbound"],
+              "lane": "events",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "runId": { "type": "string", "minLength": 1, "maxLength": 128 }
+                },
+                "required": ["runId"],
+                "additionalProperties": false
+              },
+              "maxFrameBytes": 65536,
+              "maxBufferedBytes": 262144,
+              "maxBytesPerSecond": 131072
+            }
+          ],
+          "managedServices": [
+            {
+              "id": "evalworker",
+              "scope": "profile",
+              "artifact": { "kind": "in-process" },
+              "healthPath": "/health",
+              "listeners": [],
+              "startupTimeoutMs": 30000,
+              "shutdownTimeoutMs": 5000,
+              "apiVersion": "1.0.0",
+              "requires": []
+            }
+          ],
+          "services": [
+            {
+              "name": "eval.benchmark.import",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "sourceKind": { "type": "string", "enum": ["local", "git", "url", "catalog"] },
+                  "sourceRef": { "type": "string", "minLength": 1, "maxLength": 4096 },
+                  "gitRef": { "type": "string", "minLength": 1, "maxLength": 256 },
+                  "subDir": { "type": "string", "minLength": 1, "maxLength": 512 },
+                  "benchmarkName": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "maxCases": { "type": "integer", "minimum": 1, "maximum": 5000 }
+                },
+                "required": ["sourceKind", "sourceRef"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.benchmark.upload",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "action": { "type": "string", "enum": ["upload", "delete"] },
+                  "versionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "content": { "type": "string", "minLength": 1, "maxLength": 524288 },
+                  "format": { "type": "string", "enum": ["auto", "jsonl", "json", "csv"] },
+                  "description": { "type": "string", "maxLength": 512 },
+                  "graderType": { "type": "string", "enum": ["exact_match", "contains", "numeric_tolerance", "math_equiv", "semantic_f1", "json_schema", "safety_guard"] },
+                  "extractorType": { "type": "string", "enum": ["trim_full_text", "last_line", "choice_letter", "boxed_latex", "json_code_block"] },
+                  "columnMap": {
+                    "type": "object",
+                    "properties": {
+                      "caseId": { "type": "string", "maxLength": 128 },
+                      "prompt": { "type": "string", "maxLength": 128 },
+                      "expected": { "type": "string", "maxLength": 128 },
+                      "tags": { "type": "string", "maxLength": 128 }
+                    },
+                    "additionalProperties": false
+                  },
+                  "maxCases": { "type": "integer", "minimum": 1, "maximum": 5000 }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": false,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.benchmark.list",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "benchmarkId": { "type": "string", "maxLength": 128 },
+                  "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.benchmark.preview",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "versionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+                },
+                "required": ["versionId"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.target.upsert",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "action": { "type": "string", "enum": ["target_upsert", "runner_upsert", "runner_delete"] },
+                  "kind": { "type": "string", "enum": ["ssh", "http"] },
+                  "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "runnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "displayName": { "type": "string", "minLength": 1, "maxLength": 256 },
+                  "status": { "type": "string", "enum": ["ready", "unavailable"] },
+                  "sourceKind": { "type": "string", "enum": ["manual_endpoint"] },
+                  "baseUrl": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                  "modelName": { "type": "string", "minLength": 1, "maxLength": 256 },
+                  "protocol": { "type": "string", "enum": ["openai_chat", "openai_completions", "anthropic_messages", "gemini_generate"] },
+                  "apiKey": { "type": "string", "maxLength": 512 },
+                  "credentialRef": { "type": "string", "maxLength": 256 },
+                  "probeViaRunnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "extraHeaders": { "type": "object" },
+                  "extraBody": { "type": "object" },
+                  "autoProbe": { "type": "boolean" },
+                  "endpoint": { "type": "object" },
+                  "host": { "type": "string", "minLength": 1, "maxLength": 256 },
+                  "user": { "type": "string", "maxLength": 128 },
+                  "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                  "identityFile": { "type": "string", "maxLength": 512 },
+                  "workDir": { "type": "string", "maxLength": 256 },
+                  "maxConcurrency": { "type": "integer", "minimum": 1, "maximum": 64 }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.target.discover",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "action": { "type": "string", "enum": ["models", "ssh_hosts"] },
+                  "runnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "baseUrl": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                  "apiKey": { "type": "string", "maxLength": 512 },
+                  "credentialRef": { "type": "string", "maxLength": 256 },
+                  "protocol": { "type": "string", "enum": ["openai_chat", "openai_completions", "anthropic_messages", "gemini_generate"] }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.target.list",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "status": { "type": "string", "enum": ["ready", "unavailable"] }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.target.delete",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "targetId": { "type": "string", "minLength": 1, "maxLength": 128 }
+                },
+                "required": ["targetId"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": false,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.run.smoke",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "benchmarkVersionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "candidateTargetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "baselineTargetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "caseLimit": { "type": "integer", "minimum": 1, "maximum": 10 },
+                  "concurrency": { "type": "integer", "minimum": 1, "maximum": 2 },
+                  "trialsPerCase": { "type": "integer", "minimum": 1, "maximum": 5 },
+                  "inferenceParams": { "type": "object" },
+                  "seed": { "type": "integer" },
+                  "runnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "wakeBindingId": { "type": "string", "maxLength": 256 }
+                },
+                "required": ["benchmarkVersionId", "candidateTargetId", "inferenceParams"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.run.start",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "benchmarkVersionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "candidateTargetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "baselineTargetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "concurrency": { "type": "integer", "minimum": 1, "maximum": 64 },
+                  "trialsPerCase": { "type": "integer", "minimum": 1, "maximum": 5 },
+                  "inferenceParams": { "type": "object" },
+                  "budgetLimit": { "type": "object" },
+                  "runnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "wakeBindingId": { "type": "string", "maxLength": 256 }
+                },
+                "required": ["benchmarkVersionId", "candidateTargetId", "inferenceParams"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.run.cancel",
+              "scope": "profile",
+              "kind": "effect",
+              "priority": "urgent",
+              "inputSchema": {
+                "type": "object",
+                "properties": { "runId": { "type": "string", "minLength": 1, "maxLength": 128 } },
+                "required": ["runId"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.run.reconcile",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "unknownPolicy": { "type": "string", "enum": ["mark_missing", "retry_new_attempt"] }
+                },
+                "required": ["runId", "unknownPolicy"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.run.rerun",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "parentRunId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "rerunMode": { "type": "string", "enum": ["all", "failed_only", "unknown_only"] }
+                },
+                "required": ["parentRunId", "rerunMode"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.run.regrade",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": { "runId": { "type": "string", "minLength": 1, "maxLength": 128 } },
+                "required": ["runId"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": false,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.run.list",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 50 } },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.run.status",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": { "runId": { "type": "string", "minLength": 1, "maxLength": 128 } },
+                "required": ["runId"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.run.report",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": { "runId": { "type": "string", "minLength": 1, "maxLength": 128 } },
+                "required": ["runId"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.run.cases",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "filter": { "type": "string" },
+                  "tag": { "type": "string", "maxLength": 128 },
+                  "caseIds": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 128 }, "maxItems": 50 },
+                  "offset": { "type": "integer", "minimum": 0 },
+                  "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
+                "required": ["runId"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.trace.lookup",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "traceRefId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.review.submit",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "decision": { "type": "string", "enum": ["approved", "needs_recheck", "continue_training"] },
+                  "reviewer": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "comment": { "type": "string", "maxLength": 4096 },
+                  "exportFailedIndex": { "type": "boolean" }
+                },
+                "required": ["runId", "decision", "reviewer", "comment"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": false,
+                "isOpenWorld": false,
+                "replay": "never",
+                "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.memory.get",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": { "benchmarkId": { "type": "string", "minLength": 1, "maxLength": 128 } },
+                "required": ["benchmarkId"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.grader.test",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "prompt": { "type": "string", "maxLength": 4096 },
+                  "responseText": { "type": "string", "maxLength": 16384 },
+                  "expected": {},
+                  "aliases": { "type": "array", "items": { "type": "string" }, "maxItems": 16 },
+                  "extractor": { "type": "object" },
+                  "grader": { "type": "object" }
+                },
+                "required": ["responseText", "grader"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.target.probe",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "runnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "probeViaRunnerId": { "type": "string", "minLength": 1, "maxLength": 128 }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.benchmark.env.deploy",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "versionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "mode": { "type": "string", "enum": ["check", "deploy"] },
+                  "forceReinstall": { "type": "boolean" }
+                },
+                "required": ["versionId"],
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "evalworker.status",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "evalworker.configuration",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "evalworker.check",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536
+            },
+            {
+              "name": "evalworker.retry",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "evalworker.reconcile",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "evalworker.configure",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "ownedArea": { "type": "string", "minLength": 1, "maxLength": 4096 },
+                  "tracePlatformBaseUrl": { "type": "string", "maxLength": 1024 },
+                  "traceCredentialRef": { "type": "string", "maxLength": 256 }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 65536,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.benchmark.catalog",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            },
+            {
+              "name": "eval.workbench.bootstrap",
+              "scope": "profile",
+              "kind": "query",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "runLimit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                  "caseLimit": { "type": "integer", "minimum": 1, "maximum": 20 }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072
+            }
+          ]
+        },
+        "metadata": {
+          "displayName": "Eval Agent Workbench",
+          "summary": "Standalone model evaluation workbench plugin — bring any model URL + API key to evaluate, compare A/B, and triage failures.",
+          "description": "Pure model evaluation workbench plugin for Agnes Harness. Connect any OpenAI/Anthropic/Gemini endpoint with just a URL and API key, run local/open-source benchmarks, A/B comparisons, LLM-as-a-Judge, and agentic failure triage.",
+          "locales": {
+            "zh-CN": {
+              "displayName": "模型评测 Agent 工作台",
+              "summary": "独立模型评测工作台插件：只需提供模型请求地址与 API Key 即可发起评测、A/B 对比与智能错题归因。",
+              "description": "面向任意大模型 API 的纯评测工作台插件，支持 OpenAI / Anthropic / Gemini 协议一键接入、本地与开源题集快照、免批 Smoke、全量评测、A/B 显著性检验、排行榜与 Agent 错题归因。"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "client": {
+    "id": "eval-workbench-client",
+    "entry": "./bundle.js",
+    "styles": ["./styles.css"],
+    "lifetime": "profile",
+    "supportsAdditiveUi": true,
+    "homeEntries": [
+      {
+        "id": "eval",
+        "placement": "primary"
+      }
+    ],
+    "services": [
+      "eval.benchmark.import",
+      "eval.benchmark.upload",
+      "eval.benchmark.list",
+      "eval.benchmark.preview",
+      "eval.benchmark.catalog",
+      "eval.workbench.bootstrap",
+      "eval.benchmark.env.deploy",
+      "eval.target.upsert",
+      "eval.target.discover",
+      "eval.target.list",
+      "eval.target.delete",
+      "eval.target.probe",
+      "eval.run.smoke",
+      "eval.run.start",
+      "eval.run.cancel",
+      "eval.run.reconcile",
+      "eval.run.rerun",
+      "eval.run.regrade",
+      "eval.run.list",
+      "eval.run.status",
+      "eval.run.report",
+      "eval.run.cases",
+      "eval.trace.lookup",
+      "eval.review.submit",
+      "eval.memory.get",
+      "eval.grader.test",
+      "evalworker.status",
+      "evalworker.configuration",
+      "evalworker.check",
+      "evalworker.retry",
+      "evalworker.reconcile",
+      "evalworker.configure"
+    ],
+    "streams": ["eval.progress"]
+  }
+}
