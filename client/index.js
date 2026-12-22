@@ -1516,7 +1516,7 @@ function EvalWorkbenchPage({ clientCtx, extensionContext, hostTheme }) {
     }
   };
 
-  const handleUpsertSshRunner = async (cfg) => {
+  const handleUpsertSshRunner = async (cfg, retryOp) => {
     const isHttp = cfg?.kind === 'http';
     if (isHttp) {
       const rawUrl = String(cfg?.baseUrl ?? '').trim();
@@ -1534,11 +1534,11 @@ function EvalWorkbenchPage({ clientCtx, extensionContext, hostTheme }) {
     try {
       setBusy(true);
       setErrorMsg('');
-      const out = await invokeEffectWithAr1('eval.target.upsert', {
-        action: 'runner_upsert',
-        ...cfg,
+      const { action: _dropAction, ...runnerPayload } = cfg ?? {};
+      const out = await invokeEffectWithAr1('eval.runner.upsert', {
+        ...runnerPayload,
         autoProbe: true,
-      });
+      }, retryOp?.operationId);
       if (out?.runner?.runnerId) {
         if (out.probe) {
           setRunnerProbeResults((prev) => ({ ...prev, [out.runner.runnerId]: out.probe }));
@@ -1759,6 +1759,7 @@ function EvalWorkbenchPage({ clientCtx, extensionContext, hostTheme }) {
         : handleDeployBenchmarkEnv(pendingOp.input?.versionId, pendingOp);
     }
     if (pendingOp.service === 'eval.target.upsert') return handleUpsertTarget(pendingOp);
+    if (pendingOp.service === 'eval.runner.upsert') return handleUpsertSshRunner(pendingOp.input, pendingOp);
     if (pendingOp.service === 'eval.run.rerun') return handleRerunFailed(pendingOp);
     if (pendingOp.service === 'eval.run.reconcile') {
       return handleReconcileRun(pendingOp.input?.runId, pendingOp.input?.unknownPolicy, pendingOp);

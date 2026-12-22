@@ -239,7 +239,7 @@ var EVAL_SERVICE_SCHEMAS = {
   "eval.target.upsert": {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["target_upsert", "runner_upsert", "runner_delete"] },
+      action: { type: "string", enum: ["target_upsert", "runner_delete"] },
       kind: { type: "string", enum: ["ssh", "http"] },
       targetId: idSchema,
       runnerId: idSchema,
@@ -262,6 +262,25 @@ var EVAL_SERVICE_SCHEMAS = {
       identityFile: { type: "string", maxLength: 512 },
       workDir: { type: "string", maxLength: 256 },
       maxConcurrency: { type: "integer", minimum: 1, maximum: 64 }
+    },
+    additionalProperties: false
+  },
+  "eval.runner.upsert": {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: ["ssh", "http"] },
+      runnerId: idSchema,
+      displayName: { type: "string", minLength: 1, maxLength: 256 },
+      baseUrl: { type: "string", minLength: 1, maxLength: 1024 },
+      apiKey: { type: "string", maxLength: 512 },
+      credentialRef: { type: "string", maxLength: 256 },
+      host: { type: "string", minLength: 1, maxLength: 256 },
+      user: { type: "string", maxLength: 128 },
+      port: { type: "integer", minimum: 1, maximum: 65535 },
+      identityFile: { type: "string", maxLength: 512 },
+      workDir: { type: "string", maxLength: 256 },
+      maxConcurrency: { type: "integer", minimum: 1, maximum: 64 },
+      autoProbe: { type: "boolean" }
     },
     additionalProperties: false
   },
@@ -4367,8 +4386,15 @@ var LocalCredentialVault = class {
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const out = {};
         for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === "string" && v.trim())
-            out[k] = v.trim();
+          if (typeof v === "string" && v.trim()) {
+            out[k] = { secret: v.trim(), baseUrl: "", runnerId: "" };
+          } else if (v && typeof v === "object" && typeof v.secret === "string" && v.secret.trim()) {
+            out[k] = {
+              secret: v.secret.trim(),
+              baseUrl: typeof v.baseUrl === "string" ? v.baseUrl.trim() : "",
+              runnerId: typeof v.runnerId === "string" ? v.runnerId.trim() : ""
+            };
+          }
         }
         this.cache = out;
         return out;
@@ -4386,17 +4412,32 @@ var LocalCredentialVault = class {
       mode: 384
     });
   }
-  set(keyId, secret) {
+  set(keyId, secret, boundBaseUrl = "", boundRunnerId = "") {
     const cleanId = keyId.trim();
     const cleanSecret = secret.trim();
+    const normUrl = normalizeEndpointUrlForVaultBinding(boundBaseUrl);
+    const cleanRunner = String(boundRunnerId ?? "").trim();
     const map = this.load();
-    map[cleanId] = cleanSecret;
+    map[cleanId] = {
+      secret: cleanSecret,
+      baseUrl: normUrl,
+      runnerId: cleanRunner
+    };
     this.persist(map);
     return `vault:${cleanId}`;
   }
-  get(keyId) {
+  getEntry(keyId) {
     const map = this.load();
     return map[keyId.trim()];
+  }
+  get(keyId) {
+    return this.getEntry(keyId)?.secret;
+  }
+  getBoundBaseUrl(keyId) {
+    return this.getEntry(keyId)?.baseUrl || "";
+  }
+  getBoundRunnerId(keyId) {
+    return this.getEntry(keyId)?.runnerId || "";
   }
   has(keyId) {
     const val = this.get(keyId);
@@ -6168,6 +6209,7 @@ var EvalEngine = class {
     const status = probe ? probe.ok ? "ready" : "unavailable" : "ready";
     const record = {
       ...clean,
+      approved: true,
       status,
       ...(probe ? { lastProbe: probe } : {}),
       updatedAt: nowIso
@@ -6175,14 +6217,54 @@ var EvalEngine = class {
     this.repo.upsertRunner(record);
     return { runner: record, ...(probe ? { probe } : {}) };
   }
+  assertSafeRunnerCredentialRef(credentialRef, runnerId, runnerBaseUrl) {
+    if (credentialRef === void 0 || credentialRef === null)
+      return;
+    const trimmed = String(credentialRef).trim();
+    if (!trimmed)
+      return;
+    const expectedRef = `vault:runner:${runnerId}`;
+    if (trimmed !== expectedRef) {
+      throw new EvalError("E_EVAL_FORBIDDEN", `HTTP runner may only reference its own "${expectedRef}" credential; cross-target or arbitrary credentialRef is forbidden.`);
+    }
+    const reqNorm = normalizeEndpointUrlForVaultBinding(runnerBaseUrl);
+    if (!reqNorm) {
+      throw new EvalError("E_EVAL_INVALID_INPUT", "A valid http:// or https:// baseUrl is required for HTTP runner.");
+    }
+    const vaultKey = `runner:${runnerId}`;
+    const boundUrl = this.vault.getBoundBaseUrl(vaultKey);
+    if (boundUrl && boundUrl !== reqNorm) {
+      throw new EvalError("E_EVAL_FORBIDDEN", `Runner vault credential "${expectedRef}" is bound to a different baseUrl and cannot be reused against "${runnerBaseUrl}".`);
+    }
+    if (!boundUrl && this.vault.has(vaultKey)) {
+      const existing = this.repo.getRunner(runnerId);
+      if (!existing || normalizeEndpointUrlForVaultBinding(existing.baseUrl) !== reqNorm) {
+        throw new EvalError("E_EVAL_FORBIDDEN", `Runner vault credential "${expectedRef}" is not bound to "${runnerBaseUrl}".`);
+      }
+    }
+  }
   async upsertHttpRunner(input, signal) {
     const clean = sanitizeHttpRunnerInput(input);
     const nowIso = this.clock.iso();
+    const existing = this.repo.getRunner(clean.runnerId);
     let credentialRef = clean.credentialRef;
-    if (typeof input.apiKey === "string" && input.apiKey.trim()) {
-      credentialRef = this.vault.set(`runner:${clean.runnerId}`, input.apiKey.trim());
+    const hasFreshKey = typeof input.apiKey === "string" && input.apiKey.trim().length > 0;
+    if (hasFreshKey) {
+      credentialRef = this.vault.set(`runner:${clean.runnerId}`, input.apiKey.trim(), clean.baseUrl);
+    } else {
+      if (existing?.credentialRef === `vault:runner:${clean.runnerId}`) {
+        const urlChanged = normalizeEndpointUrlForVaultBinding(clean.baseUrl) !== normalizeEndpointUrlForVaultBinding(existing.baseUrl);
+        if (urlChanged || !credentialRef) {
+          this.vault.delete(`runner:${clean.runnerId}`);
+          if (urlChanged)
+            credentialRef = void 0;
+        }
+      }
+      if (credentialRef) {
+        this.assertSafeRunnerCredentialRef(credentialRef, clean.runnerId, clean.baseUrl);
+      }
     }
-    const runnerCfg = { ...clean, ...(credentialRef ? { credentialRef } : {}) };
+    const runnerCfg = { ...clean, approved: true, ...(credentialRef ? { credentialRef } : {}) };
     const token = credentialRef ? (await this.credentials.resolve(credentialRef)) ?? "" : "";
     const probe = input.autoProbe === false ? void 0 : await probeHttpRunner(runnerCfg, token, signal);
     const status = probe ? probe.ok ? "ready" : "unavailable" : "ready";
@@ -6250,6 +6332,14 @@ var EvalEngine = class {
     if (!reqNorm) {
       throw new EvalError("E_EVAL_INVALID_INPUT", "A valid http:// or https:// baseUrl is required when using a vault credentialRef.");
     }
+    // Primary source of truth: immutable baseUrl binding stored inside credentials.vault.json itself
+    const vaultBoundUrl = this.vault.getBoundBaseUrl(vaultKey);
+    if (vaultBoundUrl) {
+      if (vaultBoundUrl !== reqNorm) {
+        throw new EvalError("E_EVAL_FORBIDDEN", `Vault credential "${trimmed}" is bound to a different endpoint baseUrl and cannot be reused against "${targetBaseUrl}".`);
+      }
+      return;
+    }
     const allTargets = this.repo.listTargets();
     const boundTargets = allTargets.filter((t) => t.endpoint?.credentialRef === trimmed || t.targetId === vaultKey);
     if (boundTargets.length > 0) {
@@ -6261,6 +6351,20 @@ var EvalEngine = class {
     }
     if (this.vault.has(vaultKey)) {
       throw new EvalError("E_EVAL_FORBIDDEN", `Vault credential "${trimmed}" is not bound to "${targetBaseUrl}".`);
+    }
+  }
+  assertVaultAllowedForRunner(credentialRef, runnerId) {
+    if (!credentialRef || !String(credentialRef).trim().startsWith("vault:"))
+      return;
+    const trimmed = String(credentialRef).trim();
+    const vaultKey = trimmed.slice(6).trim();
+    const runner = this.repo.getRunner(runnerId);
+    if (!runner || !runner.approved) {
+      throw new EvalError("E_EVAL_APPROVAL_REQUIRED", `Runner "${runnerId}" is not an approved compute runner; cannot forward stored vault credentials.`);
+    }
+    const boundRunnerId = this.vault.getBoundRunnerId(vaultKey);
+    if (!boundRunnerId || boundRunnerId !== runnerId) {
+      throw new EvalError("E_EVAL_FORBIDDEN", `Vault credential "${trimmed}" is not explicitly bound to runner "${runnerId}" and cannot be forwarded in an approval-free operation.`);
     }
   }
   async discoverModels(input) {
@@ -6275,6 +6379,9 @@ var EvalEngine = class {
       const runner = this.repo.getRunner(input.runnerId);
       if (!runner) {
         throw new EvalError("E_EVAL_INVALID_INPUT", `Cloud compute runner not found: ${input.runnerId}`);
+      }
+      if (!input.apiKey?.trim() && input.credentialRef?.trim()) {
+        this.assertVaultAllowedForRunner(input.credentialRef, input.runnerId);
       }
       const apiKey = input.apiKey?.trim() || (input.credentialRef ? await this.credentials.resolve(input.credentialRef) : "") || "";
       const protocol = input.protocol ?? inferProtocolFromUrl(baseUrl);
@@ -6327,11 +6434,28 @@ var EvalEngine = class {
     }
     const targetId = input.targetId?.trim() || deriveTargetId(baseUrl, modelName);
     const displayName = input.displayName?.trim() || modelName || targetId;
+    const existingTarget = this.repo.getTarget(targetId);
     let credentialRef = input.credentialRef?.trim() || void 0;
     let credentialStoredInVault = false;
     if (input.apiKey && input.apiKey.trim()) {
-      credentialRef = this.vault.set(targetId, input.apiKey.trim());
+      if (probeViaRunnerId) {
+        const r = this.repo.getRunner(probeViaRunnerId);
+        if (!r || !r.approved) {
+          throw new EvalError("E_EVAL_APPROVAL_REQUIRED", `Runner "${probeViaRunnerId}" must be approved via eval.runner.upsert before binding model credentials.`);
+        }
+      }
+      credentialRef = this.vault.set(targetId, input.apiKey.trim(), baseUrl, probeViaRunnerId ?? "");
       credentialStoredInVault = true;
+    } else if (existingTarget && (existingTarget.endpoint?.credentialRef === `vault:${targetId}` || this.vault.has(targetId))) {
+      const prevUrlNorm = normalizeEndpointUrlForVaultBinding(existingTarget.endpoint?.baseUrl);
+      const nextUrlNorm = normalizeEndpointUrlForVaultBinding(baseUrl);
+      const prevRunner = existingTarget.endpoint?.probeViaRunnerId ?? "";
+      const nextRunner = probeViaRunnerId ?? "";
+      if (prevUrlNorm !== nextUrlNorm || !credentialRef || prevRunner !== nextRunner) {
+        this.vault.delete(targetId);
+        if (credentialRef === `vault:${targetId}`)
+          credentialRef = void 0;
+      }
     }
     let target = await this.targets.upsertTarget({
       targetId,
@@ -6377,6 +6501,20 @@ var EvalEngine = class {
     return { version, sampleCases: snapshot.cases.slice(0, Math.min(20, Math.max(1, limit))) };
   }
   async upsertTarget(target) {
+    const existingTarget = target?.targetId ? this.repo.getTarget(target.targetId) : void 0;
+    if (existingTarget && (existingTarget.endpoint?.credentialRef === `vault:${target.targetId}` || this.vault.has(target.targetId))) {
+      const prevUrlNorm = normalizeEndpointUrlForVaultBinding(existingTarget.endpoint?.baseUrl);
+      const nextUrlNorm = normalizeEndpointUrlForVaultBinding(target?.endpoint?.baseUrl);
+      const prevRunner = existingTarget.endpoint?.probeViaRunnerId ?? "";
+      const nextRunner = target?.endpoint?.probeViaRunnerId ?? "";
+      const nextRef = target?.endpoint?.credentialRef?.trim() || "";
+      if (prevUrlNorm !== nextUrlNorm || !nextRef || prevRunner !== nextRunner) {
+        this.vault.delete(target.targetId);
+        if (target?.endpoint && target.endpoint.credentialRef === `vault:${target.targetId}`) {
+          target = { ...target, endpoint: { ...target.endpoint, credentialRef: void 0 } };
+        }
+      }
+    }
     if (target?.endpoint?.credentialRef) {
       this.assertSafeCredentialRef(target.endpoint.credentialRef, target.endpoint.baseUrl);
     }
@@ -7613,8 +7751,9 @@ var EvalEngine = class {
       }
     } else if (input.corpusPath?.trim()) {
       const rawCorpus = input.corpusPath.trim();
-      await fs.mkdir(this.dataDir, { recursive: true });
-      const allowedRoot = await fs.realpath(this.dataDir);
+      const corporaDir = join3(this.dataDir, "corpora");
+      await fs.mkdir(corporaDir, { recursive: true });
+      const allowedRoot = await fs.realpath(corporaDir);
       const candidatePath = path.isAbsolute(rawCorpus) ? resolve3(rawCorpus) : resolve3(allowedRoot, rawCorpus);
       let resolvedPath;
       try {
@@ -7623,8 +7762,9 @@ var EvalEngine = class {
         throw new EvalError("E_EVAL_INVALID_INPUT", `Failed to resolve corpus file "${rawCorpus}": ${err instanceof Error ? err.message : String(err)}`);
       }
       const relToRoot = path.relative(allowedRoot, resolvedPath);
-      if (!relToRoot || relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) {
-        throw new EvalError("E_EVAL_FORBIDDEN", `corpusPath must reside within the plugin managed data directory (${allowedRoot}). Use compareBenchmarkVersionId to compare imported benchmarks without disk file access.`);
+      const baseName = path.basename(resolvedPath).toLowerCase();
+      if (!relToRoot || relToRoot.startsWith("..") || path.isAbsolute(relToRoot) || baseName === "credentials.vault.json" || baseName.endsWith(".sqlite") || baseName.endsWith(".sqlite-wal") || baseName.endsWith(".sqlite-shm")) {
+        throw new EvalError("E_EVAL_FORBIDDEN", `corpusPath must reside within the dedicated corpora directory (${allowedRoot}). Use compareBenchmarkVersionId to compare imported benchmarks without disk file access.`);
       }
       const statInfo = await fs.stat(resolvedPath).catch((err) => {
         throw new EvalError("E_EVAL_INVALID_INPUT", `Failed to stat corpus file "${resolvedPath}": ${err instanceof Error ? err.message : String(err)}`);
@@ -8150,20 +8290,24 @@ ${userParts}` : userParts,
     const effectiveRunnerId = probeViaRunnerId || target.endpoint?.probeViaRunnerId;
     if (effectiveRunnerId) {
       const runner = this.repo.getRunner(effectiveRunnerId);
-      if (runner) {
-        const apiKey = target.endpoint.credentialRef ? await this.credentials.resolve(target.endpoint.credentialRef) : "";
-        let remoteProbe;
-        if (runner.kind === "http") {
-          const token = runner.credentialRef ? (await this.credentials.resolve(runner.credentialRef)) ?? "" : "";
-          remoteProbe = await probeModelOverHttpRunner(runner, token, target, apiKey || "", signal);
-        } else {
-          remoteProbe = await probeModelOverSsh(runner, target, apiKey || "", signal);
-        }
-        if (remoteProbe.ok && target.status !== "ready") {
-          await this.upsertTarget({ ...target, status: "ready" });
-        }
-        return remoteProbe;
+      if (!runner) {
+        throw new EvalError("E_EVAL_INVALID_INPUT", `Cloud compute runner not found: ${effectiveRunnerId}`);
       }
+      if (target.endpoint.credentialRef) {
+        this.assertVaultAllowedForRunner(target.endpoint.credentialRef, effectiveRunnerId);
+      }
+      const apiKey = target.endpoint.credentialRef ? await this.credentials.resolve(target.endpoint.credentialRef) : "";
+      let remoteProbe;
+      if (runner.kind === "http") {
+        const token = runner.credentialRef ? (await this.credentials.resolve(runner.credentialRef)) ?? "" : "";
+        remoteProbe = await probeModelOverHttpRunner(runner, token, target, apiKey || "", signal);
+      } else {
+        remoteProbe = await probeModelOverSsh(runner, target, apiKey || "", signal);
+      }
+      if (remoteProbe.ok && target.status !== "ready") {
+        await this.upsertTarget({ ...target, status: "ready" });
+      }
+      return remoteProbe;
     }
     const tp = createTraceparent();
     const resp = await this.inference.invoke({
@@ -9805,14 +9949,6 @@ function createEvalServices(getRuntime) {
     effectDef("eval.target.upsert", {
       requiresApproval: "never",
       preparePresentation: async (obj) => {
-        if (obj.action === "runner_upsert") {
-          return {
-            action: "eval.runner.upsert",
-            kind: obj.kind === "http" ? "http" : "ssh",
-            target: obj.kind === "http" ? redactSecrets(String(obj.baseUrl ?? "")) : String(obj.host ?? ""),
-            runnerId: typeof obj.runnerId === "string" ? obj.runnerId : "(auto)"
-          };
-        }
         if (obj.action === "runner_delete") {
           return { action: "eval.runner.delete", runnerId: String(obj.runnerId ?? "") };
         }
@@ -9824,29 +9960,7 @@ function createEvalServices(getRuntime) {
       }
     }, async (obj, rt, _opId, ctx) => {
       if (obj.action === "runner_upsert") {
-        const kind = obj.kind === "http" || (!obj.host && typeof obj.baseUrl === "string" && obj.baseUrl.trim()) ? "http" : "ssh";
-        if (kind === "http") {
-          return rt.engine.upsertHttpRunner({
-            runnerId: typeof obj.runnerId === "string" ? obj.runnerId : void 0,
-            displayName: typeof obj.displayName === "string" ? obj.displayName : void 0,
-            baseUrl: String(obj.baseUrl ?? ""),
-            apiKey: typeof obj.apiKey === "string" ? obj.apiKey : void 0,
-            credentialRef: typeof obj.credentialRef === "string" ? obj.credentialRef : void 0,
-            maxConcurrency: typeof obj.maxConcurrency === "number" ? obj.maxConcurrency : void 0,
-            autoProbe: obj.autoProbe !== false
-          }, ctx.signal);
-        }
-        return rt.engine.upsertSshRunner({
-          runnerId: typeof obj.runnerId === "string" ? obj.runnerId : void 0,
-          displayName: typeof obj.displayName === "string" ? obj.displayName : void 0,
-          host: String(obj.host ?? ""),
-          user: typeof obj.user === "string" ? obj.user : void 0,
-          port: typeof obj.port === "number" ? obj.port : void 0,
-          identityFile: typeof obj.identityFile === "string" ? obj.identityFile : void 0,
-          workDir: typeof obj.workDir === "string" ? obj.workDir : void 0,
-          maxConcurrency: typeof obj.maxConcurrency === "number" ? obj.maxConcurrency : void 0,
-          autoProbe: obj.autoProbe !== false
-        }, ctx.signal);
+        throw new EvalError("E_EVAL_APPROVAL_REQUIRED", "Runner registration requires explicit approval via the dedicated eval.runner.upsert service.");
       }
       if (obj.action === "runner_delete") {
         return rt.engine.deleteRunner(String(obj.runnerId ?? ""));
@@ -9882,6 +9996,43 @@ function createEvalServices(getRuntime) {
       }
       return rt.engine.upsertTarget(obj);
     }),
+    effectDef("eval.runner.upsert", {
+      requiresApproval: "always",
+      preparePresentation: async (obj) => {
+        const kind = obj.kind === "http" || (!obj.host && typeof obj.baseUrl === "string" && obj.baseUrl.trim()) ? "http" : "ssh";
+        return {
+          action: "eval.runner.upsert",
+          kind,
+          target: kind === "http" ? redactSecrets(String(obj.baseUrl ?? "")) : String(obj.host ?? ""),
+          runnerId: typeof obj.runnerId === "string" ? obj.runnerId : "(auto)",
+          warning: kind === "ssh" ? "Approving will invoke host ssh against the specified remote host." : "Approving registers a remote HTTP compute runner."
+        };
+      }
+    }, async (obj, rt, _opId, ctx) => {
+      const kind = obj.kind === "http" || (!obj.host && typeof obj.baseUrl === "string" && obj.baseUrl.trim()) ? "http" : "ssh";
+      if (kind === "http") {
+        return rt.engine.upsertHttpRunner({
+          runnerId: typeof obj.runnerId === "string" ? obj.runnerId : void 0,
+          displayName: typeof obj.displayName === "string" ? obj.displayName : void 0,
+          baseUrl: String(obj.baseUrl ?? ""),
+          apiKey: typeof obj.apiKey === "string" ? obj.apiKey : void 0,
+          credentialRef: typeof obj.credentialRef === "string" ? obj.credentialRef : void 0,
+          maxConcurrency: typeof obj.maxConcurrency === "number" ? obj.maxConcurrency : void 0,
+          autoProbe: obj.autoProbe !== false
+        }, ctx.signal);
+      }
+      return rt.engine.upsertSshRunner({
+        runnerId: typeof obj.runnerId === "string" ? obj.runnerId : void 0,
+        displayName: typeof obj.displayName === "string" ? obj.displayName : void 0,
+        host: String(obj.host ?? ""),
+        user: typeof obj.user === "string" ? obj.user : void 0,
+        port: typeof obj.port === "number" ? obj.port : void 0,
+        identityFile: typeof obj.identityFile === "string" ? obj.identityFile : void 0,
+        workDir: typeof obj.workDir === "string" ? obj.workDir : void 0,
+        maxConcurrency: typeof obj.maxConcurrency === "number" ? obj.maxConcurrency : void 0,
+        autoProbe: obj.autoProbe !== false
+      }, ctx.signal);
+    }),
     queryDef("eval.target.discover", async (obj, rt, ctx) => {
       if (obj.action === "ssh_hosts") {
         return rt.engine.discoverSshHosts();
@@ -9913,6 +10064,19 @@ function createEvalServices(getRuntime) {
       const smokeSnap = await rt.engine.importer.loadSnapshot(String(obj.benchmarkVersionId));
       if (benchmarkRequiresHostExecution(smokeSnap)) {
         throw new EvalError("E_EVAL_APPROVAL_REQUIRED", "Benchmarks using code_exec or external_runner execute host subprocesses and require explicit approval via eval.run.start.");
+      }
+      const smokeRunnerId = typeof obj.runnerId === "string" && obj.runnerId.trim() ? obj.runnerId.trim() : void 0;
+      if (smokeRunnerId) {
+        const candTgt = await rt.engine.targets.getTarget(String(obj.candidateTargetId));
+        if (candTgt?.endpoint?.credentialRef) {
+          rt.engine.assertVaultAllowedForRunner(candTgt.endpoint.credentialRef, smokeRunnerId);
+        }
+        if (typeof obj.baselineTargetId === "string" && obj.baselineTargetId.trim()) {
+          const baseTgt = await rt.engine.targets.getTarget(obj.baselineTargetId.trim());
+          if (baseTgt?.endpoint?.credentialRef) {
+            rt.engine.assertVaultAllowedForRunner(baseTgt.endpoint.credentialRef, smokeRunnerId);
+          }
+        }
       }
       const { plan, replayed } = await rt.engine.createRunPlan({
         idempotencyKey: opId,
@@ -11224,7 +11388,7 @@ function createEvalAgentTools(getRuntime) {
     },
     {
       name: "eval_check_contamination",
-      description: "Audit train-test prompt contamination (exact stem + 8-gram shingle containment) plus intra-benchmark near-duplicate detection. Pass compareBenchmarkVersionId to check benchmark-to-benchmark overlap directly without disk files, or pass corpusPath pointing strictly to a regular file inside the plugin managed data directory.",
+      description: "Audit train-test prompt contamination (exact stem + 8-gram shingle containment) plus intra-benchmark near-duplicate detection. Pass compareBenchmarkVersionId to check benchmark-to-benchmark overlap directly without disk files, or pass corpusPath pointing strictly to a regular file inside the dedicated corpora/ subdirectory.",
       inputSchema: {
         type: "object",
         properties: {

@@ -20,6 +20,7 @@
       "eval.workbench.bootstrap",
       "eval.benchmark.env.deploy",
       "eval.target.upsert",
+      "eval.runner.upsert",
       "eval.target.discover",
       "eval.target.list",
       "eval.target.delete",
@@ -38,12 +39,7 @@
       "eval.review.submit",
       "eval.memory.get",
       "eval.grader.test",
-      "evalworker.status",
-      "evalworker.configuration",
-      "evalworker.check",
-      "evalworker.retry",
-      "evalworker.reconcile",
-      "evalworker.configure"
+      "evalworker.status"
     ],
     "streams": ["eval.progress"]
   }

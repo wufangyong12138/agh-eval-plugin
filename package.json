@@ -1,6 +1,6 @@
 {
   "name": "@wufangyong12138/eval-workbench",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -216,7 +216,7 @@
               "inputSchema": {
                 "type": "object",
                 "properties": {
-                  "action": { "type": "string", "enum": ["target_upsert", "runner_upsert", "runner_delete"] },
+                  "action": { "type": "string", "enum": ["target_upsert", "runner_delete"] },
                   "kind": { "type": "string", "enum": ["ssh", "http"] },
                   "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
                   "runnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -250,6 +250,40 @@
                 "isOpenWorld": true,
                 "replay": "never",
                 "requiresApproval": "never",
+                "approvalScopes": []
+              }
+            },
+            {
+              "name": "eval.runner.upsert",
+              "scope": "profile",
+              "kind": "effect",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "kind": { "type": "string", "enum": ["ssh", "http"] },
+                  "runnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "displayName": { "type": "string", "minLength": 1, "maxLength": 256 },
+                  "baseUrl": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                  "apiKey": { "type": "string", "maxLength": 512 },
+                  "credentialRef": { "type": "string", "maxLength": 256 },
+                  "host": { "type": "string", "minLength": 1, "maxLength": 256 },
+                  "user": { "type": "string", "maxLength": 128 },
+                  "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                  "identityFile": { "type": "string", "maxLength": 512 },
+                  "workDir": { "type": "string", "maxLength": 256 },
+                  "maxConcurrency": { "type": "integer", "minimum": 1, "maximum": 64 },
+                  "autoProbe": { "type": "boolean" }
+                },
+                "additionalProperties": false
+              },
+              "outputSchema": {},
+              "timeoutMs": 30000,
+              "maxResultBytes": 131072,
+              "effectPolicy": {
+                "isDestructive": true,
+                "isOpenWorld": true,
+                "replay": "never",
+                "requiresApproval": "always",
                 "approvalScopes": []
               }
             },
