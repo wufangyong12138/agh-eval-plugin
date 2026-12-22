@@ -88,6 +88,7 @@ async function fetchRunnerJson(url, opts = {}) {
     const res = await fetch(url, {
       method: opts.method || "GET",
       headers: buildAuthHeaders(opts.token),
+      redirect: "error",
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
       signal: ctrl.signal,
     });
@@ -260,6 +261,9 @@ export class HttpExternalRunnerAdapter {
     }
     if (!runner) {
       throw makeHttpRunnerError("E_EVAL_CLOUD_JOB_FAILED", `HTTP cloud runner not found for "${runnerOrJobId}"`);
+    }
+    if (!runner.approved) {
+      throw makeHttpRunnerError("E_EVAL_APPROVAL_REQUIRED", `HTTP cloud runner "${runner.runnerId}" has not been approved via eval.runner.upsert.`);
     }
     const token = runner.credentialRef ? (await this.credentials.resolve(runner.credentialRef)) ?? "" : "";
     return { runner, token };

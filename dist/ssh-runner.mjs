@@ -1222,6 +1222,12 @@ export class SshExternalRunnerAdapter {
         "Configure an SSH runner in Models -> Cloud SSH before launching on SSH.",
       );
     }
+    if (!runner.approved) {
+      throw makeSshError(
+        "E_EVAL_APPROVAL_REQUIRED",
+        `SSH compute runner "${runner.runnerId}" has not been approved via eval.runner.upsert.`,
+      );
+    }
 
     const digest = createHash("sha256")
       .update(`${input.cloudIdempotencyKey}:${Date.now()}`)

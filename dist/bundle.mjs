@@ -4469,6 +4469,37 @@ var CompositeCredentialResolver = class {
     return void 0;
   }
 };
+const FORBIDDEN_EXTRA_HEADER_NAMES = new Set([
+  "host",
+  ":authority",
+  "authorization",
+  "proxy-authorization",
+  "x-api-key",
+  "x-goog-api-key",
+  "cookie",
+  "forwarded",
+  "x-forwarded-host",
+  "x-forwarded-for"
+]);
+function sanitizeExtraHeaders(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    return void 0;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const cleanKey = String(k ?? "").trim();
+    if (!cleanKey || /[\r\n\0\s:]/.test(cleanKey))
+      continue;
+    if (FORBIDDEN_EXTRA_HEADER_NAMES.has(cleanKey.toLowerCase())) {
+      throw new EvalError("E_EVAL_FORBIDDEN", `Header "${cleanKey}" is not permitted in extraHeaders.`);
+    }
+    const cleanVal = String(v ?? "");
+    if (/[\r\n\0]/.test(cleanVal)) {
+      throw new EvalError("E_EVAL_INVALID_INPUT", `Invalid control characters in extraHeaders["${cleanKey}"].`);
+    }
+    out[cleanKey] = cleanVal;
+  }
+  return Object.keys(out).length > 0 ? out : void 0;
+}
 function normalizeEndpointUrlForVaultBinding(rawUrl) {
   const cleaned = String(rawUrl ?? "").trim().replace(/\/+$/, "");
   if (!cleaned)
@@ -4476,6 +4507,8 @@ function normalizeEndpointUrlForVaultBinding(rawUrl) {
   try {
     const u = new URL(cleaned);
     if (u.protocol !== "http:" && u.protocol !== "https:")
+      return "";
+    if (u.username || u.password || u.search || u.hash)
       return "";
     const normPath = u.pathname.replace(/\/+$/, "");
     return `${u.origin.toLowerCase()}${normPath}`;
@@ -4564,6 +4597,7 @@ async function discoverEndpointModels(input) {
     const res = await fetch(modelsUrl, {
       method: "GET",
       headers,
+      redirect: "error",
       signal: input.signal ?? AbortSignal.timeout(1e4)
     });
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
@@ -4871,12 +4905,13 @@ var OpenAICompatibleClient = class {
     const baseUrl = endpoint.baseUrl.replace(/\/+$/, "");
     const proto = endpoint.protocol;
     const url = proto === "openai_completions" ? baseUrl.endsWith("/completions") ? baseUrl : `${baseUrl}/completions` : proto === "anthropic_messages" ? baseUrl.endsWith("/messages") ? baseUrl : `${baseUrl}/messages` : proto === "gemini_generate" ? baseUrl.includes(":generateContent") ? baseUrl : `${baseUrl}/models/${encodeURIComponent(endpoint.modelName)}:generateContent` : baseUrl.endsWith("/chat/completions") ? baseUrl : `${baseUrl}/chat/completions`;
+    const safeExtraHeaders = sanitizeExtraHeaders(endpoint.extraHeaders) ?? {};
     const headers = {
       "content-type": "application/json",
       "x-eval-client-request-id": request.clientRequestId,
       traceparent: request.traceparent,
       ...proto === "anthropic_messages" ? { "anthropic-version": "2023-06-01" } : {},
-      ...endpoint.extraHeaders ?? {}
+      ...safeExtraHeaders
     };
     if (endpoint.credentialRef?.trim()) {
       const secret = await this.credentials.resolve(endpoint.credentialRef.trim());
@@ -4961,6 +4996,7 @@ var OpenAICompatibleClient = class {
       const res = await fetch(url, {
         method: "POST",
         headers,
+        redirect: "error",
         body: JSON.stringify(body),
         signal: combinedSignal
       });
@@ -5115,7 +5151,7 @@ ${trimmedReasoning}
         }
         headers.authorization = `Bearer ${secret.trim()}`;
       }
-      const res = await fetch(url, { method: "GET", headers, signal });
+      const res = await fetch(url, { method: "GET", headers, redirect: "error", signal });
       const latencyMs = Math.max(1, Math.round(performance.now() - started));
       return { ok: res.ok || res.status === 404, latencyMs, message: `HTTP ${res.status}` };
     } catch (err) {
@@ -5692,7 +5728,7 @@ var HttpPlatformTraceResolver = class {
         headers.authorization = `Bearer ${token}`;
     }
     try {
-      const res = await fetch(url, { method: "GET", headers, signal });
+      const res = await fetch(url, { method: "GET", headers, redirect: "error", signal });
       if (!res.ok)
         return traceRef;
       const data = await res.json();
@@ -6282,8 +6318,14 @@ var EvalEngine = class {
     if (!existing) {
       throw new EvalError("E_EVAL_INVALID_INPUT", `Cloud compute runner not found: ${runnerId}`);
     }
+    if (!existing.approved) {
+      throw new EvalError("E_EVAL_APPROVAL_REQUIRED", `Cloud compute runner "${runnerId}" must be approved via eval.runner.upsert before probing.`);
+    }
     let probe;
     if (existing.kind === "http") {
+      if (existing.credentialRef) {
+        this.assertSafeRunnerCredentialRef(existing.credentialRef, existing.runnerId, existing.baseUrl);
+      }
       const token = existing.credentialRef ? (await this.credentials.resolve(existing.credentialRef)) ?? "" : "";
       probe = await probeHttpRunner(existing, token, signal);
     } else {
@@ -6315,7 +6357,7 @@ var EvalEngine = class {
     const vaultKeyRemoved = existing.credentialRef === `vault:runner:${cleanId}` ? this.vault.delete(`runner:${cleanId}`) : false;
     return { deleted, runnerId: cleanId, displayName: existing.displayName, vaultKeyRemoved };
   }
-  assertSafeCredentialRef(credentialRef, targetBaseUrl) {
+  assertSafeCredentialRef(credentialRef, targetBaseUrl, expectedTargetId) {
     if (credentialRef === void 0 || credentialRef === null)
       return;
     const trimmed = String(credentialRef).trim();
@@ -6328,9 +6370,12 @@ var EvalEngine = class {
     if (!vaultKey || vaultKey.startsWith("runner:")) {
       throw new EvalError("E_EVAL_FORBIDDEN", "Invalid or reserved vault credential reference for model endpoint.");
     }
+    if (expectedTargetId && vaultKey !== expectedTargetId) {
+      throw new EvalError("E_EVAL_FORBIDDEN", `Model target "${expectedTargetId}" may only reference its own "vault:${expectedTargetId}" credential; cross-target vault aliasing is forbidden.`);
+    }
     const reqNorm = normalizeEndpointUrlForVaultBinding(targetBaseUrl);
     if (!reqNorm) {
-      throw new EvalError("E_EVAL_INVALID_INPUT", "A valid http:// or https:// baseUrl is required when using a vault credentialRef.");
+      throw new EvalError("E_EVAL_INVALID_INPUT", "A clean http:// or https:// baseUrl (without query string, fragment, or userinfo) is required when using a vault credentialRef.");
     }
     // Primary source of truth: immutable baseUrl binding stored inside credentials.vault.json itself
     const vaultBoundUrl = this.vault.getBoundBaseUrl(vaultKey);
@@ -6404,11 +6449,12 @@ var EvalEngine = class {
    */
   async registerEndpoint(input) {
     const baseUrl = input.baseUrl.trim().replace(/\/+$/, "");
-    if (!baseUrl || !/^https?:\/\/.+/i.test(baseUrl)) {
-      throw new EvalError("E_EVAL_INVALID_INPUT", `Invalid baseUrl "${baseUrl}": must start with http:// or https://`, {
+    if (!baseUrl || !/^https?:\/\/.+/i.test(baseUrl) || !normalizeEndpointUrlForVaultBinding(baseUrl)) {
+      throw new EvalError("E_EVAL_INVALID_INPUT", `Invalid baseUrl "${baseUrl}": must be a clean http:// or https:// URL without query parameters, fragments, or embedded credentials`, {
         hint: 'Example: "https://api.openai.com/v1" or "http://127.0.0.1:8000/v1"'
       });
     }
+    const safeExtraHeaders = sanitizeExtraHeaders(input.extraHeaders);
     if (!input.apiKey?.trim() && input.credentialRef?.trim()) {
       this.assertSafeCredentialRef(input.credentialRef, baseUrl);
     }
@@ -6446,15 +6492,23 @@ var EvalEngine = class {
       }
       credentialRef = this.vault.set(targetId, input.apiKey.trim(), baseUrl, probeViaRunnerId ?? "");
       credentialStoredInVault = true;
-    } else if (existingTarget && (existingTarget.endpoint?.credentialRef === `vault:${targetId}` || this.vault.has(targetId))) {
-      const prevUrlNorm = normalizeEndpointUrlForVaultBinding(existingTarget.endpoint?.baseUrl);
-      const nextUrlNorm = normalizeEndpointUrlForVaultBinding(baseUrl);
-      const prevRunner = existingTarget.endpoint?.probeViaRunnerId ?? "";
-      const nextRunner = probeViaRunnerId ?? "";
-      if (prevUrlNorm !== nextUrlNorm || !credentialRef || prevRunner !== nextRunner) {
-        this.vault.delete(targetId);
-        if (credentialRef === `vault:${targetId}`)
-          credentialRef = void 0;
+    } else {
+      if (credentialRef) {
+        this.assertSafeCredentialRef(credentialRef, baseUrl, targetId);
+      }
+      if (existingTarget && (existingTarget.endpoint?.credentialRef === `vault:${targetId}` || this.vault.has(targetId))) {
+        const prevUrlNorm = normalizeEndpointUrlForVaultBinding(existingTarget.endpoint?.baseUrl);
+        const nextUrlNorm = normalizeEndpointUrlForVaultBinding(baseUrl);
+        const prevProto = existingTarget.endpoint?.protocol ?? "";
+        const prevRunner = existingTarget.endpoint?.probeViaRunnerId ?? "";
+        const nextRunner = probeViaRunnerId ?? "";
+        const prevHeaders = JSON.stringify(existingTarget.endpoint?.extraHeaders ?? {});
+        const nextHeaders = JSON.stringify(safeExtraHeaders ?? {});
+        if (prevUrlNorm !== nextUrlNorm || prevProto !== protocol || !credentialRef || prevRunner !== nextRunner || prevHeaders !== nextHeaders) {
+          this.vault.delete(targetId);
+          if (credentialRef === `vault:${targetId}`)
+            credentialRef = void 0;
+        }
       }
     }
     let target = await this.targets.upsertTarget({
@@ -6468,7 +6522,7 @@ var EvalEngine = class {
         modelName,
         ...credentialRef ? { credentialRef } : {},
         ...probeViaRunnerId ? { probeViaRunnerId } : {},
-        ...input.extraHeaders && Object.keys(input.extraHeaders).length > 0 ? { extraHeaders: input.extraHeaders } : {},
+        ...safeExtraHeaders ? { extraHeaders: safeExtraHeaders } : {},
         ...input.extraBody && Object.keys(input.extraBody).length > 0 ? { extraBody: input.extraBody } : {}
       }
     });
@@ -6501,22 +6555,40 @@ var EvalEngine = class {
     return { version, sampleCases: snapshot.cases.slice(0, Math.min(20, Math.max(1, limit))) };
   }
   async upsertTarget(target) {
-    const existingTarget = target?.targetId ? this.repo.getTarget(target.targetId) : void 0;
-    if (existingTarget && (existingTarget.endpoint?.credentialRef === `vault:${target.targetId}` || this.vault.has(target.targetId))) {
+    const cleanId = String(target?.targetId ?? "").trim();
+    if (!cleanId) {
+      throw new EvalError("E_EVAL_INVALID_INPUT", "targetId is required");
+    }
+    const safeExtraHeaders = sanitizeExtraHeaders(target?.endpoint?.extraHeaders);
+    const existingTarget = this.repo.getTarget(cleanId);
+    if (existingTarget && (existingTarget.endpoint?.credentialRef === `vault:${cleanId}` || this.vault.has(cleanId))) {
       const prevUrlNorm = normalizeEndpointUrlForVaultBinding(existingTarget.endpoint?.baseUrl);
       const nextUrlNorm = normalizeEndpointUrlForVaultBinding(target?.endpoint?.baseUrl);
+      const prevProto = existingTarget.endpoint?.protocol ?? "";
+      const nextProto = target?.endpoint?.protocol ?? "";
       const prevRunner = existingTarget.endpoint?.probeViaRunnerId ?? "";
       const nextRunner = target?.endpoint?.probeViaRunnerId ?? "";
+      const prevHeaders = JSON.stringify(existingTarget.endpoint?.extraHeaders ?? {});
+      const nextHeaders = JSON.stringify(safeExtraHeaders ?? {});
       const nextRef = target?.endpoint?.credentialRef?.trim() || "";
-      if (prevUrlNorm !== nextUrlNorm || !nextRef || prevRunner !== nextRunner) {
-        this.vault.delete(target.targetId);
-        if (target?.endpoint && target.endpoint.credentialRef === `vault:${target.targetId}`) {
+      if (prevUrlNorm !== nextUrlNorm || prevProto !== nextProto || !nextRef || prevRunner !== nextRunner || prevHeaders !== nextHeaders) {
+        this.vault.delete(cleanId);
+        if (target?.endpoint && target.endpoint.credentialRef === `vault:${cleanId}`) {
           target = { ...target, endpoint: { ...target.endpoint, credentialRef: void 0 } };
         }
       }
     }
+    if (target?.endpoint) {
+      target = {
+        ...target,
+        endpoint: {
+          ...target.endpoint,
+          ...safeExtraHeaders ? { extraHeaders: safeExtraHeaders } : { extraHeaders: void 0 }
+        }
+      };
+    }
     if (target?.endpoint?.credentialRef) {
-      this.assertSafeCredentialRef(target.endpoint.credentialRef, target.endpoint.baseUrl);
+      this.assertSafeCredentialRef(target.endpoint.credentialRef, target.endpoint.baseUrl, cleanId);
     }
     return this.targets.upsertTarget(target);
   }
@@ -11482,11 +11554,11 @@ function createEvalAgentTools(getRuntime) {
       },
       meta: {
         isReadOnly: false,
-        isDestructive: false,
+        isDestructive: true,
         isConcurrencySafe: false,
         isOpenWorld: false,
         replay: "never",
-        requiresApproval: "never"
+        requiresApproval: "always"
       },
       async execute(args) {
         const obj = asObject(args);
